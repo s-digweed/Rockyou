@@ -18,10 +18,13 @@ Outputs (committed to the repo, read by TiviMate):
   roku.m3u          flat playlist, jmp2.uk stream URLs, consolidated groups
   roku_epg.xml      XMLTV built from each channel's `programs`
   rockyou_state.json.gz   rolling state (do not delete)
+  roku_years.json.gz      movie-year cache from Roku's own content API (safe to delete; refills)
 """
 
+import re
 import sys
 import gzip
+from concurrent.futures import ThreadPoolExecutor
 import json
 import time
 import collections
@@ -47,6 +50,14 @@ MATT_EPG_URL = "https://github.com/matthuisman/i.mjh.nz/raw/refs/heads/master/Ro
 EPG_RAW_URL = "https://raw.githubusercontent.com/s-digweed/Rockyou/main/roku_epg.xml.gz"
 
 STATE_FILE = "rockyou_state.json.gz"
+YEARS_FILE = "roku_years.json.gz"
+
+# Movie years: Matt's EPG has none, but every programme's icon URL carries its Roku
+# content id, and Roku's public content API returns type + releaseYear for it (no key).
+ROKU_CONTENT_URL = ("https://therokuchannel.roku.com/api/v2/homescreen/content/"
+                    "https%3A%2F%2Fcontent.sr.roku.com%2Fcontent%2Fv1%2Froku-trc%2F{id}")
+YEARS_NEW_PER_RUN = 800      # new ids looked up per run (the cache fills over the first few runs)
+YEARS_RECHECK_DAYS = 90      # re-ask about ids that came back empty after this long
 M3U_FILE   = "roku.m3u"
 EPG_FILE   = "roku_epg.xml.gz"
 
@@ -303,6 +314,70 @@ def _epg_ts(s):
         return None
 
 
+def load_years():
+    try:
+        with gzip.open(YEARS_FILE, "rt", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_years(cache):
+    with gzip.open(YEARS_FILE, "wt", encoding="utf-8") as f:
+        json.dump(cache, f, separators=(",", ":"), sort_keys=True)
+
+
+def _roku_meta(cid):
+    """-> [type, year] from Roku's content API, or ["", 0] if it can't say."""
+    try:
+        r = requests.get(ROKU_CONTENT_URL.format(id=cid), headers={"User-Agent": UA}, timeout=15)
+        if r.status_code != 200:
+            return ["", 0]
+        j = r.json()
+        y = j.get("releaseYear") or (j.get("releaseDate") or "")[:4]
+        return [j.get("type") or "", int(y) if str(y).isdigit() else 0]
+    except Exception:
+        return ["", 0]
+
+
+_CID = re.compile(r"/id/([0-9a-f]{32})/")
+_HAS_YEAR = re.compile(r"\((?:19|20)\d\d\)\s*$")
+
+
+def add_movie_years(progs, cache):
+    """Append " (YYYY)" to movie titles (programmes with no episode-num), using Roku's own
+    release year. Looks up at most YEARS_NEW_PER_RUN new ids per run; cached after that."""
+    now = now_ts()
+    want = {}
+    for p in progs:
+        if p.find("episode-num") is not None:
+            continue
+        ic = p.find("icon")
+        m = _CID.search(ic.get("src", "")) if ic is not None else None
+        if m:
+            want.setdefault(m.group(1), []).append(p)
+    todo = [c for c in want
+            if c not in cache or (not cache[c][1] and now - cache[c][2] > YEARS_RECHECK_DAYS * 86400)]
+    todo = todo[:YEARS_NEW_PER_RUN]
+    if todo:
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for c, meta in zip(todo, ex.map(_roku_meta, todo)):
+                cache[c] = meta + [now]
+    added = 0
+    for c, ps in want.items():
+        kind, year = (cache.get(c) or ["", 0])[:2]
+        if kind != "movie" or not year:
+            continue
+        for p in ps:
+            t = p.find("title")
+            if t is not None and t.text and not _HAS_YEAR.search(t.text):
+                t.text = f"{t.text.strip()} ({year})"
+                added += 1
+    left = sum(1 for c in want if c not in cache)
+    print(f"Movie years: {added} titles dated, {len(todo)} looked up this run"
+          + (f", {left} still to look up" if left else ""))
+
+
 def build_epg_rich(merged):
     """Enrich the guide from Matt's rich Roku EPG (all.xml.gz): keep title,
     description, episode-num and programme art, but DROP <sub-title> whenever it
@@ -326,12 +401,23 @@ def build_epg_rich(merged):
             out.append(ET.tostring(ch, encoding="unicode").strip())
             kept_ch += 1
 
+    progs = []
     for p in root.findall("programme"):
         if p.get("channel") not in keep:
             continue
         stop = _epg_ts(p.get("stop", ""))
         if stop is not None and stop <= now:
             continue                                  # drop finished programmes
+        progs.append(p)
+
+    try:
+        years = load_years()
+        add_movie_years(progs, years)
+        save_years(years)
+    except Exception as e:                            # years are a nicety; never block the guide
+        print(f"Movie years skipped: {e}")
+
+    for p in progs:
         title = (p.findtext("title") or "").strip()
         st = p.find("sub-title")
         if st is not None and (st.text or "").strip() == title:
