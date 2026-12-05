@@ -56,7 +56,7 @@ YEARS_FILE = "roku_years.json.gz"
 # content id, and Roku's public content API returns type + releaseYear for it (no key).
 ROKU_CONTENT_URL = ("https://therokuchannel.roku.com/api/v2/homescreen/content/"
                     "https%3A%2F%2Fcontent.sr.roku.com%2Fcontent%2Fv1%2Froku-trc%2F{id}")
-YEARS_NEW_PER_RUN = 800      # new ids looked up per run (the cache fills over the first few runs)
+YEARS_NEW_PER_RUN = 4000     # new ids looked up per run (enough for every Roku movie in one go)
 YEARS_RECHECK_DAYS = 90      # re-ask about ids that came back empty after this long
 M3U_FILE   = "roku.m3u"
 EPG_FILE   = "roku_epg.xml.gz"
@@ -341,11 +341,12 @@ def _roku_meta(cid):
 
 
 _CID = re.compile(r"/id/([0-9a-f]{32})/")
+_SE = re.compile(r"^(S\d+)\s*(E\d+)", re.I)
 _HAS_YEAR = re.compile(r"\((?:19|20)\d\d\)\s*$")
 
 
 def add_movie_years(progs, cache):
-    """Append " (YYYY)" to movie titles (programmes with no episode-num), using Roku's own
+    """Append " (YYYY)" to movie and TV-special titles (programmes with no episode-num), using Roku's own
     release year. Looks up at most YEARS_NEW_PER_RUN new ids per run; cached after that."""
     now = now_ts()
     want = {}
@@ -366,7 +367,7 @@ def add_movie_years(progs, cache):
     added = 0
     for c, ps in want.items():
         kind, year = (cache.get(c) or ["", 0])[:2]
-        if kind != "movie" or not year:
+        if kind not in ("movie", "tvspecial") or not year:
             continue
         for p in ps:
             t = p.find("title")
@@ -423,6 +424,9 @@ def build_epg_rich(merged):
         if st is not None and (st.text or "").strip() == title:
             p.remove(st)                              # <-- the fix: drop the repeat
             deduped += 1
+        for en in p.findall("episode-num"):           # house style: "S04 E09", not "S04E09"
+            if en.get("system") == "onscreen" and en.text:
+                en.text = _SE.sub(r"\1 \2", en.text.strip())
         out.append(ET.tostring(p, encoding="unicode").strip())
         kept_prog += 1
 
