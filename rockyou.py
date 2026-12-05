@@ -57,7 +57,7 @@ YEARS_FILE = "roku_years.json.gz"
 ROKU_CONTENT_URL = ("https://therokuchannel.roku.com/api/v2/homescreen/content/"
                     "https%3A%2F%2Fcontent.sr.roku.com%2Fcontent%2Fv1%2Froku-trc%2F{id}")
 YEARS_NEW_PER_RUN = 4000     # new ids looked up per run (enough for every Roku movie in one go)
-YEARS_RECHECK_DAYS = 90      # re-ask about ids that came back empty after this long
+YEARS_RECHECK_DAYS = 1       # ids Roku had no year for are asked again next day
 M3U_FILE   = "roku.m3u"
 EPG_FILE   = "roku_epg.xml.gz"
 
@@ -329,10 +329,17 @@ def save_years(cache):
 
 def _roku_meta(cid):
     """-> [type, year] from Roku's content API, or ["", 0] if it can't say."""
+    for attempt in range(3):                         # Roku rate-limits bursts: back off and retry
+        try:
+            r = requests.get(ROKU_CONTENT_URL.format(id=cid), headers={"User-Agent": UA}, timeout=15)
+        except Exception:
+            r = None
+        if r is not None and r.status_code == 200:
+            break
+        time.sleep(2 * (attempt + 1))
+    else:
+        return None                                   # failed: not cached, tried again next run
     try:
-        r = requests.get(ROKU_CONTENT_URL.format(id=cid), headers={"User-Agent": UA}, timeout=15)
-        if r.status_code != 200:
-            return ["", 0]
         j = r.json()
         y = j.get("releaseYear") or (j.get("releaseDate") or "")[:4]
         return [j.get("type") or "", int(y) if str(y).isdigit() else 0]
@@ -363,7 +370,8 @@ def add_movie_years(progs, cache):
     if todo:
         with ThreadPoolExecutor(max_workers=8) as ex:
             for c, meta in zip(todo, ex.map(_roku_meta, todo)):
-                cache[c] = meta + [now]
+                if meta is not None:                  # only real answers are cached
+                    cache[c] = meta + [now]
     added = 0
     for c, ps in want.items():
         kind, year = (cache.get(c) or ["", 0])[:2]
